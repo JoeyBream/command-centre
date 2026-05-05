@@ -19,7 +19,7 @@ interface RunRecord {
 }
 
 const HISTORY_KEY = "dashboard:run-history";
-const MAX_HISTORY = 5;
+const MAX_HISTORY = 20;
 
 function loadHistory(): RunRecord[] {
   try {
@@ -128,11 +128,12 @@ export default function Home() {
     }
   }, [expanded, skills]);
 
-  function expandSkill(folder: string) {
+  // Fix #8: optionally restore context when navigating from history
+  function expandSkill(folder: string, restoredContext?: string) {
     window.location.hash = folder;
     setExpanded(folder);
     setOutput("");
-    setContext("");
+    setContext(restoredContext ?? "");
     outputAccRef.current = "";
   }
 
@@ -144,8 +145,10 @@ export default function Home() {
     outputAccRef.current = "";
   }
 
-  async function runSkill(skill: Skill) {
+  // Fix #8: accept optional contextOverride so Re-run can bypass stale state
+  async function runSkillWithContext(skill: Skill, contextOverride?: string) {
     if (running) return;
+    const activeContext = contextOverride !== undefined ? contextOverride : context;
     setRunning(skill.folder);
     setOutput("");
     setElapsed(0);
@@ -176,7 +179,7 @@ export default function Home() {
       const res = await fetch("/api/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ skill: skill.folder, context }),
+        body: JSON.stringify({ skill: skill.folder, context: activeContext }),
         signal: ctrl.signal,
       });
 
@@ -237,7 +240,8 @@ export default function Home() {
         const record: RunRecord = {
           skillName: skill.name,
           folder: skill.folder,
-          context,
+          // Fix #8: store full context so it can be restored
+          context: outputAccRef.current ? activeContext : "",
           timestamp: Date.now(),
           preview,
         };
@@ -245,6 +249,11 @@ export default function Home() {
         setHistory(loadHistory());
       }
     }
+  }
+
+  // Convenience wrapper for normal (non-Re-run) invocations
+  function runSkill(skill: Skill) {
+    return runSkillWithContext(skill);
   }
 
   function cancelRun() {
@@ -423,38 +432,18 @@ export default function Home() {
                             ref={outputRef}
                             className="mt-4 bg-zinc-950 border border-zinc-800 rounded-lg text-sm text-zinc-300 overflow-auto max-h-96"
                           >
-                            {(() => {
-                              // Split output on sentinel markers and render each segment
-                              const segments = output.split(/(\x00ERROR\x00.*?\x00|\x00CONNLOST\x00)/);
-                              return (
-                                <div className="p-4 prose prose-invert prose-sm max-w-none">
-                                  {segments.map((seg, idx) => {
-                                    if (seg.startsWith("\x00ERROR\x00")) {
-                                      const msg = seg.slice(8, seg.length - 1);
-                                      return (
-                                        <div key={idx} className="not-prose my-3 p-3 border border-red-500/60 bg-red-950/40 rounded-lg">
-                                          <p className="text-red-400 font-medium text-xs uppercase tracking-wide mb-1">Error</p>
-                                          <p className="text-red-300 text-sm">{msg}</p>
-                                        </div>
-                                      );
-                                    }
-                                    if (seg === "\x00CONNLOST\x00") {
-                                      return (
-                                        <div key={idx} className="not-prose my-3 p-3 border border-amber-500/60 bg-amber-950/40 rounded-lg">
-                                          <p className="text-amber-400 font-medium text-xs uppercase tracking-wide mb-1">Connection lost</p>
-                                          <p className="text-amber-300 text-sm">Could not reach Claude. Check that the terminal process is still running and try again.</p>
-                                        </div>
-                                      );
-                                    }
-                                    if (!seg) return null;
-                                    return <ReactMarkdown key={idx}>{seg}</ReactMarkdown>;
-                                  })}
-                                  {isRunning && (
-                                    <span className="inline-block w-2 h-4 bg-indigo-400 animate-pulse ml-0.5 align-text-bottom" />
-                                  )}
-                                </div>
-                              );
-                            })()}
+                            {/* Fix #10: convert sentinel markers to markdown-native blockquotes,
+                                then render the whole output as a single ReactMarkdown pass */}
+                            <div className="p-4 prose prose-invert prose-sm max-w-none">
+                              <ReactMarkdown>
+                                {output
+                                  .replace(/\x00ERROR\x00(.*?)\x00/g, (_m, msg) => `\n\n> ⚠️ Error: ${msg}\n\n`)
+                                  .replace(/\x00CONNLOST\x00/g, "\n\n> ⚠️ Connection lost — could not reach Claude. Check that the terminal process is still running and try again.\n\n")}
+                              </ReactMarkdown>
+                              {isRunning && (
+                                <span className="inline-block w-2 h-4 bg-indigo-400 animate-pulse ml-0.5 align-text-bottom" />
+                              )}
+                            </div>
                           </div>
                         )}
                       </div>
@@ -477,7 +466,7 @@ export default function Home() {
                 <div
                   key={i}
                   className="flex items-start gap-4 rounded-lg border border-zinc-800 bg-zinc-900/50 p-4 cursor-pointer hover:border-zinc-600 hover:bg-zinc-900 transition-colors"
-                  onClick={() => expandSkill(record.folder)}
+                  onClick={() => expandSkill(record.folder, record.context)}
                 >
                   <div className="shrink-0 text-indigo-400 font-medium text-sm w-32 truncate">
                     /{record.skillName}
@@ -499,8 +488,25 @@ export default function Home() {
                       </p>
                     )}
                   </div>
-                  <div className="shrink-0 text-xs text-zinc-600">
-                    {formatTime(record.timestamp)}
+                  <div className="flex items-center gap-3 shrink-0">
+                    <span className="text-xs text-zinc-600">{formatTime(record.timestamp)}</span>
+                    {/* Fix #8: Re-run button — restores context and immediately runs */}
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (running) return;
+                        const skill = skills.find((s) => s.folder === record.folder);
+                        if (!skill) return;
+                        // Expand, restore context, then run with the stored context directly
+                        expandSkill(record.folder, record.context);
+                        setContext(record.context);
+                        runSkillWithContext(skill, record.context);
+                      }}
+                      disabled={!!running}
+                      className="text-xs px-2 py-1 rounded bg-zinc-700 hover:bg-zinc-600 text-zinc-300 disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      Re-run
+                    </button>
                   </div>
                 </div>
               ))}
