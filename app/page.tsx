@@ -55,12 +55,16 @@ export default function Home() {
   const [output, setOutput] = useState("");
   const [history, setHistory] = useState<RunRecord[]>([]);
   const [elapsed, setElapsed] = useState(0);
+  const [streamStatus, setStreamStatus] = useState<"idle" | "connecting" | "receiving" | "waiting">("idle");
+  const [idleSince, setIdleSince] = useState(0);
   const outputRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const currentSkillRef = useRef<Skill | null>(null);
   const outputAccRef = useRef("");
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const lastChunkRef = useRef<number>(0);
+  const idleTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const fetchSkills = useCallback(() => {
     setSkillsError(null);
@@ -145,13 +149,25 @@ export default function Home() {
     setRunning(skill.folder);
     setOutput("");
     setElapsed(0);
+    setStreamStatus("connecting");
+    setIdleSince(0);
     outputAccRef.current = "";
+    lastChunkRef.current = Date.now();
 
     // Start elapsed timer
     const start = Date.now();
     timerRef.current = setInterval(() => {
       setElapsed(Math.floor((Date.now() - start) / 1000));
     }, 1000);
+
+    // Start idle-detection ticker: marks stream as "waiting" if no chunk for 5s
+    idleTimerRef.current = setInterval(() => {
+      const gap = Math.floor((Date.now() - lastChunkRef.current) / 1000);
+      if (gap >= 5) {
+        setStreamStatus("waiting");
+        setIdleSince(gap);
+      }
+    }, 500);
 
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -178,10 +194,14 @@ export default function Home() {
           try {
             const data = JSON.parse(line.slice(6));
             if (data.text) {
+              lastChunkRef.current = Date.now();
+              setStreamStatus("receiving");
               outputAccRef.current += data.text;
               setOutput(outputAccRef.current);
             } else if (data.error) {
-              outputAccRef.current += `\n[Error: ${data.error}]`;
+              lastChunkRef.current = Date.now();
+              setStreamStatus("receiving");
+              outputAccRef.current += `\n\x00ERROR\x00${data.error}\x00`;
               setOutput(outputAccRef.current);
             } else if (data.done) {
               setRunning(null);
@@ -192,18 +212,27 @@ export default function Home() {
         }
       }
     } catch (err: unknown) {
-      if (err instanceof Error && err.name !== "AbortError") {
-        outputAccRef.current += `\n[Error: ${err.message}]`;
+      if (err instanceof Error && err.name === "AbortError") {
+        // User cancelled — no message needed
+      } else {
+        // Network-level failure
+        outputAccRef.current += `\n\x00CONNLOST\x00`;
         setOutput(outputAccRef.current);
       }
     } finally {
       if (timerRef.current) clearInterval(timerRef.current);
       timerRef.current = null;
+      if (idleTimerRef.current) clearInterval(idleTimerRef.current);
+      idleTimerRef.current = null;
+      setStreamStatus("idle");
       setRunning(null);
       abortRef.current = null;
 
-      // Save to history
-      const preview = outputAccRef.current.slice(0, 500);
+      // Save to history — strip sentinel markers for the preview
+      const preview = outputAccRef.current
+        .replace(/\x00ERROR\x00(.*?)\x00/g, "[Error: $1]")
+        .replace(/\x00CONNLOST\x00/g, "[Connection lost]")
+        .slice(0, 500);
       if (preview) {
         const record: RunRecord = {
           skillName: skill.name,
@@ -224,6 +253,9 @@ export default function Home() {
     }
     if (timerRef.current) clearInterval(timerRef.current);
     timerRef.current = null;
+    if (idleTimerRef.current) clearInterval(idleTimerRef.current);
+    idleTimerRef.current = null;
+    setStreamStatus("idle");
     setRunning(null);
   }
 
@@ -354,6 +386,27 @@ export default function Home() {
                           )}
                         </div>
 
+                        {/* Stream status line */}
+                        {isRunning && (
+                          <div className="flex items-center gap-2 h-5">
+                            {streamStatus === "connecting" && (
+                              <span className="text-xs text-zinc-500">Connecting...</span>
+                            )}
+                            {streamStatus === "receiving" && (
+                              <>
+                                <span className="w-2 h-2 rounded-full bg-green-500 shrink-0" />
+                                <span className="text-xs text-zinc-400">Receiving output...</span>
+                              </>
+                            )}
+                            {streamStatus === "waiting" && (
+                              <>
+                                <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
+                                <span className="text-xs text-zinc-400">Idle for {idleSince}s — Claude is thinking</span>
+                              </>
+                            )}
+                          </div>
+                        )}
+
                         {isRunning && !output && (
                           <div className="mt-4 p-4 bg-zinc-950 border border-zinc-800 rounded-lg flex items-center gap-3">
                             <div className="flex gap-1">
@@ -368,12 +421,40 @@ export default function Home() {
                         {output && (
                           <div
                             ref={outputRef}
-                            className="mt-4 p-4 bg-zinc-950 border border-zinc-800 rounded-lg text-sm text-zinc-300 overflow-auto max-h-96 prose prose-invert prose-sm max-w-none"
+                            className="mt-4 bg-zinc-950 border border-zinc-800 rounded-lg text-sm text-zinc-300 overflow-auto max-h-96"
                           >
-                            <ReactMarkdown>{output}</ReactMarkdown>
-                            {isRunning && (
-                              <span className="inline-block w-2 h-4 bg-indigo-400 animate-pulse ml-0.5 align-text-bottom" />
-                            )}
+                            {(() => {
+                              // Split output on sentinel markers and render each segment
+                              const segments = output.split(/(\x00ERROR\x00.*?\x00|\x00CONNLOST\x00)/);
+                              return (
+                                <div className="p-4 prose prose-invert prose-sm max-w-none">
+                                  {segments.map((seg, idx) => {
+                                    if (seg.startsWith("\x00ERROR\x00")) {
+                                      const msg = seg.slice(8, seg.length - 1);
+                                      return (
+                                        <div key={idx} className="not-prose my-3 p-3 border border-red-500/60 bg-red-950/40 rounded-lg">
+                                          <p className="text-red-400 font-medium text-xs uppercase tracking-wide mb-1">Error</p>
+                                          <p className="text-red-300 text-sm">{msg}</p>
+                                        </div>
+                                      );
+                                    }
+                                    if (seg === "\x00CONNLOST\x00") {
+                                      return (
+                                        <div key={idx} className="not-prose my-3 p-3 border border-amber-500/60 bg-amber-950/40 rounded-lg">
+                                          <p className="text-amber-400 font-medium text-xs uppercase tracking-wide mb-1">Connection lost</p>
+                                          <p className="text-amber-300 text-sm">Could not reach Claude. Check that the terminal process is still running and try again.</p>
+                                        </div>
+                                      );
+                                    }
+                                    if (!seg) return null;
+                                    return <ReactMarkdown key={idx}>{seg}</ReactMarkdown>;
+                                  })}
+                                  {isRunning && (
+                                    <span className="inline-block w-2 h-4 bg-indigo-400 animate-pulse ml-0.5 align-text-bottom" />
+                                  )}
+                                </div>
+                              );
+                            })()}
                           </div>
                         )}
                       </div>
@@ -407,9 +488,16 @@ export default function Home() {
                         {record.context}
                       </p>
                     )}
-                    <p className="text-xs text-zinc-400 line-clamp-2 font-mono">
-                      {record.preview}
-                    </p>
+                    {record.preview.startsWith("[Error:") || record.preview.startsWith("[Connection lost]") ? (
+                      <p className="text-xs text-red-400 line-clamp-2 font-mono flex items-start gap-1.5">
+                        <span className="shrink-0 mt-px">⚠</span>
+                        <span>{record.preview}</span>
+                      </p>
+                    ) : (
+                      <p className="text-xs text-zinc-400 line-clamp-2 font-mono">
+                        {record.preview}
+                      </p>
+                    )}
                   </div>
                   <div className="shrink-0 text-xs text-zinc-600">
                     {formatTime(record.timestamp)}
